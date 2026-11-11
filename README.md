@@ -25,12 +25,18 @@ push-button devirtualizer:
 - VMP 1.x/2.x front-ends are heuristic scanners; their old static
   walkers are kept as cross-check oracles, not primary paths.
 - x86-32 ELF (VMP 3.x on Linux): `scan`, `mine`, `mine-emu`, the
-  `trace_elf32` live tracer and `lift32` (Remill `--arch x86`).
+  `trace_elf32` live tracer (with `STATE=` full-environment seeding, see
+  `--help`-style notes in its header) and `lift32` (Remill `--arch x86`).
   Section-stripped ELFs map via PT_LOAD; decoding follows the ELF class
   (PE stays 64-bit, bit-for-bit). The PE snapshot harness
   (`harness/snapshot.rs`, `trace_open_fetch`) remains x64/PE-only.
   `trace_elf32` uses host-side libc stubs; see its header for the
   documented harness lies.
+- A full worked pipeline that replays a *captured* runtime state (e.g. a
+  dongle-gated VM burn loop an entry-based tracer cannot reach) — state
+  export from Unicorn, `STATE=` replay, `lift32`, CFG walker — lives in
+  the target's repo: `deob_out/vmpdevirt/README.md` in the phoenix2.1
+  worktree (commands are target-specific but the steps are generic).
 
 ## Layout
 
