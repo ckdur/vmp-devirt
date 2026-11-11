@@ -15,6 +15,15 @@
 //!   ARGV         space-separated argv (default: basename of <elf>)
 //!   LOG_READS=lo:hi[,lo:hi]  log data reads in these ranges to reads.jsonl
 //!                (eip, handler index, address, size, value)
+//!   STATE=PREFIX  seed the WHOLE environment from a captured runtime
+//!                state: PREFIX.json (regs incl. gs/fs base, img_lo/img_hi,
+//!                tsc, stub map, eip) + PREFIX.bin ([addr][len][bytes]
+//!                pages, 4KB-aligned). Skips the synthetic environment;
+//!                memory, GPRs, TLS, import trampolines all come from the
+//!                capture; execution starts at the captured EIP unless a
+//!                start-va arg or TSC pin is given. Pair this with an
+//!                instrumented loader that can reach states a static
+//!                tracer cannot (dongle-gated VM loops).
 //!   POKE=va=val[,va=val]  dword writes after loading (state a real
 //!                loader/runtime would have set; every poke is printed)
 //!   LOG=new|all  new (default): write a dispatch edge (from,handler) or a
@@ -285,7 +294,7 @@ fn main() -> Result<()> {
     let bin = PEBinary::load(&args[1]).with_context(|| format!("load {}", args[1]))?;
     anyhow::ensure!(bin.decode_bits() == 32, "not a 32-bit ELF");
     let elf = bin.parse_elf()?;
-    let start = match args.get(2) {
+    let mut start = match args.get(2) {
         Some(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16)?,
         None => elf.entry,
     };
@@ -293,11 +302,104 @@ fn main() -> Result<()> {
         .and_then(|v| if let Some(h) = v.strip_prefix("0x") { u64::from_str_radix(h, 16).ok() } else { v.parse().ok() })
         .unwrap_or(d);
     let bound = env_u64("BOUND", 50_000_000);
-    let tsc = env_u64("TSC", 0);
+    let mut tsc = env_u64("TSC", 0);
     let dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "./data".into());
     std::fs::create_dir_all(&dir)?;
 
     let mut emu = Unicorn::new(Arch::X86, Mode::MODE_32).map_err(|e| anyhow::anyhow!("uc: {:?}", e))?;
+    // STATE=PREFIX: seed the environment from a captured runtime state
+    // (PREFIX.json + PREFIX.bin, e.g. exported by an instrumented loader).
+    // Memory comes from the state pages, registers from the state, import
+    // stubs from the state's stub map, and execution starts at the captured
+    // EIP (unless a start-va is given). Everything else (dispatch/fetch/
+    // path recording, lazy data mapping, TSC pin) works unchanged. Default
+    // runs (no STATE) build the synthetic environment exactly as before.
+    let state_prefix = std::env::var("STATE").ok().filter(|v| !v.is_empty());
+    let mut stubs: HashMap<u64, String> = HashMap::new();
+    let mut state_span: Option<(u64, u64)> = None;
+    let mut img_span_elf = (0u64, 0u64);
+    if let Some(prefix) = &state_prefix {
+        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}.json", prefix))
+            .with_context(|| format!("STATE: read {}.json", prefix))?)
+            .with_context(|| format!("STATE: parse {}.json", prefix))?;
+        let blob = std::fs::read(format!("{}.bin", prefix))
+            .with_context(|| format!("STATE: read {}.bin", prefix))?;
+        // Split into pages, merge adjacent ones into runs (map once per
+        // run: every uc_mem_map commits a full memory-topology rebuild, so
+        // per-page mapping is quadratic and hangs on 100k+ page states),
+        // then write page contents.
+        let mut pages: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut off = 0usize;
+        let mut npages = 0u64;
+        while off + 8 <= blob.len() {
+            let addr = u32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]) as u64;
+            let len = u32::from_le_bytes([blob[off + 4], blob[off + 5], blob[off + 6], blob[off + 7]]) as usize;
+            off += 8;
+            pages.push((addr, blob[off..off + len].to_vec()));
+            off += len;
+            npages += 1;
+        }
+        pages.sort_by_key(|p| p.0);
+        let mut runs: Vec<(u64, u64)> = Vec::new(); // [lo, hi) merged
+        for (a, b) in &pages {
+            let (lo, hi) = (*a, a + b.len() as u64);
+            match runs.last_mut() {
+                Some(r) if lo <= r.1 => r.1 = r.1.max(hi),
+                _ => runs.push((lo, hi)),
+            }
+        }
+        for (lo, hi) in &runs {
+            let plo = lo & !0xfff;
+            let phi = (hi + 0xfff) & !0xfff;
+            if phi > plo {
+                emu.mem_map(plo, phi - plo, Prot::ALL)
+                    .map_err(|e| anyhow::anyhow!("STATE: map {:#x}: {:?}", plo, e))?;
+            }
+        }
+        for (a, b) in &pages {
+            emu.mem_write(*a, b)
+                .map_err(|e| anyhow::anyhow!("STATE: write {:#x}: {:?}", a, e))?;
+        }
+        let set_reg = |emu: &mut Unicorn<()>, k: &str, r: RegisterX86| {
+            if let Some(v) = meta["regs"].get(k).and_then(|x| x.as_u64()) { let _ = emu.reg_write(r, v); }
+        };
+        set_reg(&mut emu, "eax", RegisterX86::EAX);
+        set_reg(&mut emu, "ecx", RegisterX86::ECX);
+        set_reg(&mut emu, "edx", RegisterX86::EDX);
+        set_reg(&mut emu, "ebx", RegisterX86::EBX);
+        set_reg(&mut emu, "esp", RegisterX86::ESP);
+        set_reg(&mut emu, "ebp", RegisterX86::EBP);
+        set_reg(&mut emu, "esi", RegisterX86::ESI);
+        set_reg(&mut emu, "edi", RegisterX86::EDI);
+        if let Some(v) = meta["regs"].get("eflags").and_then(|x| x.as_u64()) { let _ = emu.reg_write(RegisterX86::EFLAGS, v); }
+        if let Some(v) = meta.get("gs_base").and_then(|x| x.as_u64()) { let _ = emu.reg_write(RegisterX86::GS_BASE, v); }
+        if let Some(v) = meta.get("fs_base").and_then(|x| x.as_u64()) { let _ = emu.reg_write(RegisterX86::FS_BASE, v); }
+        let parse_hex = |k: &str| k.trim_start_matches("0x").parse::<u64>().ok();
+        stubs = meta["stubs"].as_object().map(|o| {
+            o.iter().filter_map(|(k, v)| {
+                let a = parse_hex(k)?;
+                Some((a, v.as_str()?.to_string()))
+            }).collect()
+        }).unwrap_or_default();
+        state_span = Some((
+            meta.get("img_lo").and_then(|x| x.as_u64()).unwrap_or(0),
+            meta.get("img_hi").and_then(|x| x.as_u64()).unwrap_or(0),
+        ));
+        if args.get(2).is_none() {
+            if let Some(eip) = meta.get("eip").and_then(|x| x.as_u64()) {
+                start = eip;
+            }
+        }
+        // Continue the rdtsc counter from the captured state unless pinned.
+        if std::env::var("TSC").is_err() {
+            if let Some(v) = meta.get("tsc").and_then(|x| x.as_u64()) {
+                tsc = v;
+            }
+        }
+        let tsc0 = meta.get("tsc").and_then(|x| x.as_u64()).unwrap_or(0);
+        eprintln!("STATE: {} pages, {} stubs, start {:#x}, tsc {}", npages, stubs.len(),
+            emu.reg_read(RegisterX86::EIP).unwrap_or(0), tsc0);
+    } else {
     // Image: page-union of every mapped section/segment, then bytes.
     let mut spans: Vec<(u64, u64)> = bin.map_sections()?.iter()
         .map(|(_, va, _, _, virt)| (va & !0xfff, (va + *virt as u64 + 0xfff) & !0xfff)).collect();
@@ -306,6 +408,8 @@ fn main() -> Result<()> {
     for (lo, hi) in spans {
         match merged.last_mut() { Some(m) if lo <= m.1 => m.1 = m.1.max(hi), _ => merged.push((lo, hi)) }
     }
+    img_span_elf = (merged.first().map(|m| m.0).unwrap_or(0),
+                    merged.last().map(|m| m.1).unwrap_or(0));
     for (lo, hi) in &merged {
         emu.mem_map(*lo, hi - lo, Prot::ALL).map_err(|e| anyhow::anyhow!("map {:#x}: {:?}", lo, e))?;
     }
@@ -319,7 +423,6 @@ fn main() -> Result<()> {
     let _ = emu.reg_write(RegisterX86::GS_BASE, TLS);
 
     // Imports: JUMP_SLOT / GLOB_DAT / R_386_32 -> function stubs or zeroed objects.
-    let mut stubs: HashMap<u64, String> = HashMap::new();
     let mut nobj = 0u64;
     for r in elf.pltrelocs.iter().chain(elf.dynrels.iter()) {
         let Some(sym) = elf.dynsyms.get(r.r_sym) else { continue };
@@ -377,6 +480,7 @@ fn main() -> Result<()> {
     let _ = emu.mem_write(esp, &frame);
     emu.reg_write(RegisterX86::ESP, esp).ok();
     emu.reg_write(RegisterX86::EFLAGS, 0x202).ok();
+    } // else: STATE mode skipped the synthetic environment entirely
 
     let out = |n: &str| -> Result<std::io::BufWriter<std::fs::File>> {
         Ok(std::io::BufWriter::new(std::fs::File::create(format!("{}/{}", dir, n))?))
@@ -390,7 +494,8 @@ fn main() -> Result<()> {
 
     let st = Rc::new(RefCell::new(St { heap: HEAP, ..Default::default() }));
     // Decode cache: flat over the image span, map elsewhere (stubs, heap).
-    let (img_lo, img_hi) = (merged.first().map(|m| m.0).unwrap_or(0), merged.last().map(|m| m.1).unwrap_or(0));
+    // STATE mode: the state's own image span; else the mapped-ELF spans.
+    let (img_lo, img_hi) = state_span.unwrap_or(img_span_elf);
     let flat: Rc<RefCell<Vec<Option<Info>>>> = Rc::new(RefCell::new(vec![None; (img_hi - img_lo) as usize]));
     let cache: Rc<RefCell<HashMap<u64, Info>>> = Rc::new(RefCell::new(HashMap::new()));
     let log_all = std::env::var("LOG").map(|v| v == "all").unwrap_or(false);
