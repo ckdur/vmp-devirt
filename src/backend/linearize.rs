@@ -77,11 +77,18 @@ pub fn linearize_path32(path: &[u64], read: &dyn Fn(u64, usize) -> Option<Vec<u8
                 _ => dropped += 1, // jcc / jecxz: path already chose
             },
             FlowControl::Call => {
-                anyhow::ensure!(next == Some(ins.near_branch_target()),
-                    "call at {:#x} does not reach next path VA", va);
-                out.push(0x68); // push imm32 (return address)
-                out.extend_from_slice(&(ins.next_ip() as u32).to_le_bytes());
-                kept += 1;
+                if next == Some(ins.next_ip() as u64) {
+                    // native call: the path resumes at the fallthrough (the
+                    // stub ran out of image); drop the call as an opaque host
+                    // interaction the trace already resolved
+                    dropped += 1;
+                } else {
+                    anyhow::ensure!(next == Some(ins.near_branch_target()),
+                        "call at {:#x} does not reach next path VA", va);
+                    out.push(0x68); // push imm32 (return address)
+                    out.extend_from_slice(&(ins.next_ip() as u32).to_le_bytes());
+                    kept += 1;
+                }
             }
             FlowControl::Return => {
                 let n = if ins.op_count() == 1 { ins.immediate16() as u32 } else { 0 };

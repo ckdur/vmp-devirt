@@ -105,6 +105,7 @@ struct St {
     /// handler already recorded).
     path: Option<(u64, Vec<u64>)>,
     seen_paths: std::collections::HashSet<u64>,
+    path_done: bool,
     paths_n: u64,
     pending: Vec<Cand>,
     handler_n: u64,
@@ -589,7 +590,24 @@ fn main() -> Result<()> {
                 let _ = emu.reg_write(RegisterX86::EIP, ret);
             }
             s.prev = None;
-            s.path = None; // native call: not a VM handler path
+            // keep the path across a native call only when the path is clean
+            // (all in-image handler code): the __libc_start_main trampoline
+            // (0x0a0f0000) and the stubs are not part of any handler.  Cut the
+            // import chain (PLT/thunks) and the trampoline region; drop the
+            // path when anything else leaked in.
+            let mut clean = true;
+            if let Some((_, p)) = s.path.as_mut() {
+                while let Some(&a) = p.last() {
+                    if (0x8049170..0x8049800).contains(&a)
+                       || (0x868f220..0x868f520).contains(&a)
+                       || a >= 0x0a00_0000 {
+                        p.pop();
+                    } else { break; }
+                }
+                clean = p.iter().all(|&a| a < 0x0a00_0000);
+                if clean && p.len() < 20000 && p.last() != Some(&addr) { p.push(addr); }
+            }
+            if !clean { s.path = None; }
             return;
         }
         let info = if addr >= img_lo && addr < img_hi {
@@ -614,6 +632,7 @@ fn main() -> Result<()> {
             }
             if !s.seen_paths.contains(&addr) {
                 s.path = Some((addr, Vec::with_capacity(256)));
+                s.path_done = false;
             }
             s.handler_n += 1;
             if s.seen_edges.insert((from, addr)) || log_all {
@@ -633,8 +652,17 @@ fn main() -> Result<()> {
         }
         s.last_read = None;
         s.want_read = matches!(info, Info::Load { .. });
+        let done = s.path_done;
         if let Some((_, p)) = s.path.as_mut() {
-            if p.len() < 20000 { p.push(addr); } else { s.path = None; }
+            if p.len() < 20000 && !done {
+                if p.last() != Some(&addr) && p.contains(&addr) {
+                    // first loop back-edge: cut the path here (one iteration);
+                    // the lifter drops the trailing jcc
+                    s.path_done = true;
+                } else {
+                    p.push(addr);
+                }
+            } else if p.len() >= 20000 { s.path = None; }
         }
         match info {
             Info::Rdtsc => {
