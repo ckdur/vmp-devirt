@@ -71,6 +71,72 @@ const STK_TOP: u64 = 0x7f00_0000;
 const STKSZ: u64 = 0x20_0000;
 const TLS: u64 = 0x0a20_0000;
 
+// ---- fake /dev + SenseLock dongle (port of init_runbox/shim.c fake mode) ----
+const FAKE_DIR: u64 = OBJ + 0x200;          // fake DIR* (opendir("/dev"))
+const FAKE_DIRENT: u64 = OBJ + 0x300;       // fake struct dirent scratch
+const FAKE_STATUS_FILE: u64 = OBJ + 0x400;  // fake FILE* (fopen("/proc/self/status"))
+
+// 512-byte HDIO_GET_IDENTITY template (shim.c HD_IDENTITY, all unit-identifying
+// fields blanked; serial/fw/model overlaid at runtime, plain, like hd_identity()).
+const HD_IDENTITY: [u8; 512] = [
+    0x40, 0x04, 0xff, 0x3f, 0x37, 0xc8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x10, 0x80,
+    0x00, 0x40, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00,
+    0xff, 0x3f, 0x10, 0x00, 0x3f, 0x00, 0x10, 0xfc, 0xfb, 0x00, 0x01, 0x01,
+    0xb0, 0x4b, 0xf9, 0x0d, 0x00, 0x00, 0x07, 0x00, 0x03, 0x00, 0x78, 0x00,
+    0x78, 0x00, 0x78, 0x00, 0x78, 0x00, 0x08, 0x4d, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x00, 0x0e, 0xc5, 0x86, 0x00,
+    0x4c, 0x01, 0x40, 0x00, 0xf0, 0x07, 0x28, 0x00, 0x6b, 0x74, 0x01, 0x74,
+    0x63, 0x41, 0x29, 0x70, 0x01, 0xb4, 0x63, 0x41, 0x7f, 0x40, 0x01, 0x80,
+    0x0a, 0x00, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x4b, 0xf9, 0x0d,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x40, 0x00, 0x00,
+    0xc3, 0x57, 0x82, 0x54, 0x76, 0x89, 0x09, 0xac, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x40,
+    0x1c, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x21, 0x00, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x20, 0x20, 0x20, 0x20, 0x02, 0x37, 0x80, 0x00, 0x00, 0x00, 0x14, 0x50,
+    0xa0, 0x00, 0x02, 0x02, 0x00, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x3f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xb0, 0x4b, 0xf9, 0x0d, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xa5, 0xea, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa5, 0xad,
+];
+// Placeholder 80 09 (ATR request) reply, fake-mode fallback (shim.c REAL_ATR).
+const REAL_ATR: [u8; 24] = [
+    0x3b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+// Fake SenseLock HID report descriptor (shim.c rdesc, 22 bytes).
+const RDESC: [u8; 22] = [
+    0x06, 0xa0, 0xff, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0x15, 0x00, 0x26,
+    0xff, 0x00, 0x75, 0x08, 0x96, 0x00, 0x02, 0xb1, 0x02, 0xc0,
+];
+// /proc/self/status with TracerPid: 0 (init_runbox/fakestatus), served to
+// fopen/fread/fgets like the shim's redirection.
+const FAKE_STATUS: &[u8] = b"Name:\tinit\nUmask:\t0022\nState:\tR (running)\nTgid:\t1\nNgid:\t0\nPid:\t1\nPPid:\t0\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t\nVmPeak:\t    4096 kB\nVmSize:\t    4096 kB\nThreads:\t1\nSigQ:\t0/1024\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nSeccomp:\t0\n";
+
 #[derive(Clone, Copy, Debug)]
 enum Info {
     Rdtsc,
@@ -92,7 +158,6 @@ struct Cand {
     born: u64,
 }
 
-#[derive(Default)]
 struct St {
     n: u64,
     prev: Option<(u64, Info)>,
@@ -112,6 +177,36 @@ struct St {
     heap: u64,
     stop: Option<String>,
     fetch_n: u64,
+    // ---- fake dongle state (shim.c fake mode) ----
+    /// Last SET_FEATURE command bytes (dongle outbound).
+    lastset: [u8; 300],
+    lastlen: usize,
+    /// Next fake fd to hand out (open of /dev/hidraw*, /dev/sda, /tmp/d).
+    fake_fd_next: u32,
+    /// Fds that are the fake blank disk (/dev/sda*, /tmp/d): reads serve
+    /// zeros, writes succeed.
+    disk_fds: [u32; 8],
+    disk_fds_n: usize,
+    /// /dev scan position: 0 = next readdir/getdents returns the hidraw0
+    /// entry, 1 = end of directory.
+    devscan_pos: u32,
+    /// Read offset into FAKE_STATUS (the fake /proc/self/status stream).
+    fstat_pos: usize,
+}
+
+impl Default for St {
+    fn default() -> Self {
+        St {
+            n: 0, prev: None, last_read: None, want_read: false,
+            seen_edges: Default::default(), seen_fetch: Default::default(),
+            path: None, seen_paths: Default::default(), path_done: false,
+            paths_n: 0, pending: Vec::new(), handler_n: 0, heap: 0,
+            stop: None, fetch_n: 0,
+            lastset: [0; 300], lastlen: 0, fake_fd_next: 3,
+            disk_fds: [0; 8], disk_fds_n: 0, devscan_pos: 0,
+            fstat_pos: 0,
+        }
+    }
 }
 
 fn gpr(r: Register) -> Option<RegisterX86> {
@@ -202,6 +297,57 @@ fn cstr(emu: &Unicorn<()>, va: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Minimal printf for the snprintf-family stubs: %s %d %i %u %x %X %p %c %%,
+/// length modifiers/flags/width consumed but ignored (args are 32-bit).
+/// Writes at most maxlen-1 bytes + NUL to dest; returns the would-be length
+/// (snprintf semantics, glibc-style).
+fn fmt_snprintf(emu: &mut Unicorn<()>, dest: u64, maxlen: u64, fmt: &str,
+                 args: &[u64], start: usize) -> u64 {
+    let mut out: Vec<u8> = Vec::new();
+    let mut ai = start;
+    let b = fmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < b.len() && matches!(b[j], b'0'..=b'9' | b'-' | b'+' | b' ' | b'#' | b'.' | b'l' | b'h' | b'z' | b'j' | b't') {
+            j += 1;
+        }
+        let arg = || args.get(ai).copied().unwrap_or(0);
+        let conv = *b.get(j).unwrap_or(&0);
+        match conv {
+            b's' => {
+                let s = match cstr(emu, arg()) { Some(s) => s, None => "(null)".into() };
+                out.extend_from_slice(s.as_bytes());
+                ai += 1;
+            }
+            b'c' => { out.push(arg() as u8); ai += 1; }
+            b'd' | b'i' => { out.extend_from_slice(format!("{}", arg() as u32 as i32).as_bytes()); ai += 1; }
+            b'u' => { out.extend_from_slice(format!("{}", arg() as u32).as_bytes()); ai += 1; }
+            b'x' => { out.extend_from_slice(format!("{:x}", arg() as u32).as_bytes()); ai += 1; }
+            b'X' => { out.extend_from_slice(format!("{:X}", arg() as u32).as_bytes()); ai += 1; }
+            b'p' => {
+                out.extend_from_slice(b"0x");
+                out.extend_from_slice(format!("{:x}", arg() as u32).as_bytes());
+                ai += 1;
+            }
+            b'%' => { out.push(b'%'); }
+            _ => out.extend_from_slice(&b[i..=j]),
+        }
+        i = j + 1;
+    }
+    let n = out.len();
+    let take = (maxlen.saturating_sub(1) as usize).min(n);
+    let mut w = out[..take].to_vec();
+    w.push(0);
+    let _ = emu.mem_write(dest, &w);
+    n as u64
+}
+
 /// Bump allocator in the heap region (16-byte aligned, never reused).
 fn alloc(st: &mut St, n: u64) -> u64 {
     let a = st.heap;
@@ -209,9 +355,132 @@ fn alloc(st: &mut St, n: u64) -> u64 {
     a
 }
 
+/// Plain space-padded ASCII copy (shim.c ata_str_plain, used by hd_identity).
+fn ata_str_plain(dst: &mut [u8], src: &str, width: usize) {
+    let mut tmp = vec![b' '; width];
+    let s = src.as_bytes();
+    let n = s.len().min(width);
+    tmp[..n].copy_from_slice(&s[..n]);
+    dst.copy_from_slice(&tmp);
+}
+
+/// ioctl(0x030d): the identity init must see (shim.c hd_identity: HD_IDENTITY
+/// with serial/fw/model overlaid plain at ATA byte offsets 20/46/54).
+fn hd_identity(emu: &mut Unicorn<()>, buf: u64) {
+    let mut id = HD_IDENTITY;
+    ata_str_plain(&mut id[20..40], "0000000000", 20);
+    ata_str_plain(&mut id[46..54], "0000", 8);
+    ata_str_plain(&mut id[54..94], "GENERIC DISK", 40);
+    let _ = emu.mem_write(buf, &id);
+}
+
+/// The fake-mode ioctl chain (shim.c ioctl, sandbox branch): HDIO_GET_IDENTITY,
+/// HIDIOCGRAWINFO / HIDIOCGRDESCSIZE / HIDIOCGRDESC, and the HID feature-report
+/// SET_FEATURE (t=0x4806) / GET_FEATURE (t=0x4807) APDU flow. Returns the ioctl
+/// result value.
+fn ioctl_fake(emu: &mut Unicorn<()>, st: &mut St, req: u64, buf: u64) -> u64 {
+    let t = req & 0xffff;
+    let len = ((req >> 16) & 0x3fff) as usize;
+    if req == 0x030d && buf != 0 {
+        hd_identity(emu, buf);
+        return 0;
+    }
+    if req == 0x8008_4803 {
+        // HIDIOCGRAWINFO: dwords {3, 0x485e0471} (USB 0471:485e = SenseLock),
+        // little-endian: bustype=3, vendor=0x0471, product=0x485e.
+        let _ = emu.mem_write(buf, &[3, 0, 0, 0, 0x71, 0x04, 0x5e, 0x48]);
+        return 0;
+    }
+    if req == 0x8004_4801 {
+        let _ = emu.mem_write(buf, &(RDESC.len() as u32).to_le_bytes());
+        return 0;
+    }
+    if req == 0x9004_4802 {
+        // rdesc goes at buf+4 (HIDIOCGRDESC's first word is the size)
+        let _ = emu.mem_write(buf + 4, &RDESC);
+        return 0;
+    }
+    if t == 0x4806 {
+        // SET_FEATURE: record the command, report the transfer length.
+        let n = len.min(300);
+        if let Ok(b) = emu.mem_read_as_vec(buf, n) {
+            let m = b.len().min(300);
+            st.lastset[..m].copy_from_slice(&b[..m]);
+            st.lastlen = m;
+        }
+        return len as u64;
+    }
+    if t == 0x4807 {
+        // GET_FEATURE: zero a[1..len-1], a[0]=1, then the fake reply.
+        if len > 1 {
+            let _ = emu.mem_write(buf + 1, &vec![0u8; len - 1]);
+        }
+        let _ = emu.mem_write(buf, &[1]);
+        if st.lastlen >= 2 && st.lastset[0] == 0x80 && st.lastset[1] == 0x09 {
+            // ATR request: a[1] = 24, a[2..26] = REAL_ATR.
+            let mut r = vec![0u8; 1 + REAL_ATR.len()];
+            r[0] = REAL_ATR.len() as u8;
+            r[1..].copy_from_slice(&REAL_ATR);
+            let _ = emu.mem_write(buf + 1, &r);
+        } else {
+            // APDU reply: a[1]=n+2, a[2..2+n]=0x5a^i, a[2+n]=0x90, a[3+n]=0x00
+            // (shim.c: n derived from the last command's Lc/Le fields).
+            let mut n = 0usize;
+            if st.lastlen >= 2 {
+                let l = st.lastset[1] as usize;
+                if l >= 5 {
+                    let lc = st.lastset[6] as usize;
+                    if l == 5 {
+                        n = lc;
+                    } else if l > 5 + lc {
+                        n = st.lastset[7 + lc] as usize;
+                    }
+                }
+            }
+            if n > 240 {
+                n = 240;
+            }
+            let mut r = Vec::with_capacity(n + 3);
+            r.push((n + 2) as u8);
+            for i in 0..n {
+                r.push(0x5a ^ i as u8);
+            }
+            r.push(0x90);
+            r.push(0x00);
+            let _ = emu.mem_write(buf + 1, &r);
+        }
+        return len as u64;
+    }
+    0
+}
+
+/// The fabricated /dev entry init waits for: a hidraw node (d_type=DT_CHR,
+/// d_name="hidraw0"), 32-bit glibc struct dirent layout.
+fn dirent_hidraw(emu: &mut Unicorn<()>, buf: u64) {
+    let mut e = Vec::new();
+    e.extend_from_slice(&1u32.to_le_bytes()); // d_ino
+    e.extend_from_slice(&0u32.to_le_bytes()); // d_off
+    e.extend_from_slice(&280u16.to_le_bytes()); // d_reclen
+    e.push(2); // d_type = DT_CHR
+    e.extend_from_slice(b"hidraw0\0");
+    let _ = emu.mem_write(buf, &e);
+}
+
+/// The same entry as a linux_dirent64 (getdents/getdents64, nr 141/220).
+fn getdents_hidraw(emu: &mut Unicorn<()>, buf: u64) {
+    let mut e = Vec::new();
+    e.extend_from_slice(&1u64.to_le_bytes()); // d_ino
+    e.extend_from_slice(&0u64.to_le_bytes()); // d_off
+    e.extend_from_slice(&24u16.to_le_bytes()); // d_reclen
+    e.push(2); // d_type = DT_CHR
+    e.extend_from_slice(b"hidraw0\0");
+    let _ = emu.mem_write(buf, &e);
+}
+
 /// Host-side libc semantics. Returns Some(eax) to return to the caller,
 /// None when the stub redirected control itself (or stopped).
-fn libc(emu: &mut Unicorn<()>, st: &mut St, name: &str, a: &[u64; 6], esp: u64) -> Option<u64> {
+fn libc(emu: &mut Unicorn<()>, st: &mut St, name: &str, a: &[u64; 12], esp: u64,
+         byname: &HashMap<String, u64>) -> Option<u64> {
     let w = |emu: &mut Unicorn<()>, va: u64, b: &[u8]| { let _ = emu.mem_write(va, b); };
     Some(match name {
         "malloc" | "_Znwj" | "_Znaj" | "valloc" => alloc(st, a[0]),
@@ -248,7 +517,20 @@ fn libc(emu: &mut Unicorn<()>, st: &mut St, name: &str, a: &[u64; 6], esp: u64) 
         "strlen" => cstr(emu, a[0]).map(|s| s.len() as u64).unwrap_or(0),
         "strcpy" | "__strcpy_chk" => { let s = cstr(emu, a[1]).unwrap_or_default(); let mut b = s.into_bytes(); b.push(0); w(emu, a[0], &b); a[0] }
         "strdup" => { let s = cstr(emu, a[0]).unwrap_or_default(); let r = alloc(st, s.len() as u64 + 1); let mut b = s.into_bytes(); b.push(0); w(emu, r, &b); r }
+        // printf family: enough of the format for the VM's own calls
+        // (e.g. "/dev/%s" with the dirent name, see __snprintf_chk).
+        "__snprintf_chk" => fmt_snprintf(emu, a[0], a[1], &cstr(emu, a[4]).unwrap_or_default(), a, 5),
+        "snprintf" | "__snprintf" => fmt_snprintf(emu, a[0], a[1], &cstr(emu, a[2]).unwrap_or_default(), a, 3),
+        "sprintf" => fmt_snprintf(emu, a[0], u64::MAX, &cstr(emu, a[1]).unwrap_or_default(), a, 2),
+        "__sprintf_chk" => fmt_snprintf(emu, a[0], a[2], &cstr(emu, a[3]).unwrap_or_default(), a, 4),
         "sysconf" | "getpagesize" => 4096,
+        // VMP's own lazy import resolution calls dlsym for names its GOT
+        // thunks do not cover; answer from the stub map so the returned
+        // pointer lands on a stubbed address and the named stub fires.
+        "dlsym" | "dlvsym" => {
+            let n = cstr(emu, a[1]).unwrap_or_default();
+            byname.get(&n).copied().unwrap_or(0)
+        }
         "getpid" | "getppid" | "getuid" | "geteuid" | "getgid" => 1,
         "time" => { if a[0] != 0 { w(emu, a[0], &0x5f00_0000u32.to_le_bytes()); } 0x5f00_0000 }
         "gettimeofday" => { w(emu, a[0], &[0u8; 8]); 0 }
@@ -277,7 +559,139 @@ fn libc(emu: &mut Unicorn<()>, st: &mut St, name: &str, a: &[u64; 6], esp: u64) 
             eprintln!("__libc_start_main: init={:#x} main={:#x}", init, main);
             return None;
         }
-        "exit" | "_exit" | "abort" | "__stack_chk_fail" | "__assert_fail" => {
+        // A captured pre-fork frame holds the REAL canary while gs:[0x14]
+        // reads 0 in the emulator (gs_base=0), so the check always fires on
+        // frames created before the fork; treat it as passed (return to the
+        // check site) instead of stopping. Real aborts (exit/assert) still stop.
+        "__stack_chk_fail" => 0,
+        // ---- fake /dev + dongle (shim.c fake mode) ----
+        "ioctl" => ioctl_fake(emu, st, a[1], a[2]),
+        "opendir" => {
+            if cstr(emu, a[0]).as_deref() == Some("/dev") {
+                st.devscan_pos = 0;
+                FAKE_DIR
+            } else {
+                0
+            }
+        }
+        "readdir" => {
+            if a[0] == FAKE_DIR && st.devscan_pos == 0 {
+                st.devscan_pos = 1;
+                dirent_hidraw(emu, FAKE_DIRENT);
+                FAKE_DIRENT
+            } else {
+                0
+            }
+        }
+        "open" | "open64" | "__open" | "__open64" => {
+            let p = cstr(emu, a[0]).unwrap_or_default();
+            if p.contains("/dev/hidraw") || p.contains("/dev/sda") || p == "/tmp/d" {
+                let fd = st.fake_fd_next;
+                st.fake_fd_next += 1;
+                if p.contains("/dev/sda") || p == "/tmp/d" {
+                    if (st.disk_fds_n as usize) < st.disk_fds.len() {
+                        st.disk_fds[st.disk_fds_n] = fd;
+                        st.disk_fds_n += 1;
+                    }
+                }
+                fd as u64
+            } else {
+                0xffff_ffff // -1: nothing else exists in the fake sandbox
+            }
+        }
+        "openat" | "openat64" | "__openat" => {
+            let p = cstr(emu, a[1]).unwrap_or_default();
+            if p.contains("/dev/hidraw") || p.contains("/dev/sda") || p == "/tmp/d" {
+                let fd = st.fake_fd_next;
+                st.fake_fd_next += 1;
+                if p.contains("/dev/sda") || p == "/tmp/d" {
+                    if (st.disk_fds_n as usize) < st.disk_fds.len() {
+                        st.disk_fds[st.disk_fds_n] = fd;
+                        st.disk_fds_n += 1;
+                    }
+                }
+                fd as u64
+            } else {
+                0xffff_ffff
+            }
+        }
+        "close" | "__close" | "fclose" => 0,
+        // Fake blank disk (sparse zeros, like the native run's disk.img):
+        // reads serve zeros (MBR + ciphertext front), dongle reads EOF.
+        "read" | "__read" | "__read_nocancel" => {
+            let fd = a[0] as u32;
+            if st.disk_fds[..st.disk_fds_n].contains(&fd) {
+                let n = (a[2] as usize).min(0x100_0000);
+                if a[1] != 0 && n > 0 {
+                    let _ = emu.mem_write(a[1], &vec![0u8; n]);
+                }
+                n as u64
+            } else {
+                0
+            }
+        }
+        "pread" | "pread64" | "__pread" | "__pread64" => {
+            let fd = a[0] as u32;
+            if st.disk_fds[..st.disk_fds_n].contains(&fd) {
+                let n = (a[2] as usize).min(0x100_0000);
+                if a[1] != 0 && n > 0 {
+                    let _ = emu.mem_write(a[1], &vec![0u8; n]);
+                }
+                n as u64
+            } else {
+                0
+            }
+        }
+        "write" | "__write" | "pwrite" | "pwrite64" | "__pwrite" | "__pwrite64" => a[2],
+        "lseek" | "__lseek" | "lseek64" | "llseek" => a[1],
+        "fopen" | "fopen64" => {
+            if cstr(emu, a[0]).as_deref() == Some("/proc/self/status") {
+                st.fstat_pos = 0;
+                FAKE_STATUS_FILE
+            } else {
+                0
+            }
+        }
+        "fread" => {
+            if a[3] == FAKE_STATUS_FILE {
+                let size = a[1].max(1) as usize;
+                let nmemb = a[2] as usize;
+                let avail = FAKE_STATUS.len().saturating_sub(st.fstat_pos);
+                let mut nbytes = size.saturating_mul(nmemb).min(avail);
+                let items = nbytes / size;
+                nbytes = items * size;
+                let _ = emu.mem_write(a[0], &FAKE_STATUS[st.fstat_pos..st.fstat_pos + nbytes]);
+                st.fstat_pos += nbytes;
+                items as u64
+            } else {
+                0
+            }
+        }
+        "fgets" => {
+            if a[2] == FAKE_STATUS_FILE {
+                let pos = st.fstat_pos;
+                if pos >= FAKE_STATUS.len() {
+                    0
+                } else {
+                    let rest = &FAKE_STATUS[pos..];
+                    let end = rest.iter().position(|&c| c == b'\n').map(|i| i + 1).unwrap_or(rest.len());
+                    let take = end.min(a[1].saturating_sub(1) as usize);
+                    let mut b = rest[..take].to_vec();
+                    b.push(0);
+                    let _ = emu.mem_write(a[0], &b);
+                    st.fstat_pos += end;
+                    a[0]
+                }
+            } else {
+                0
+            }
+        }
+        "reboot" => {
+            st.stop = Some(format!("reboot({:#x})", a[0]));
+            let _ = emu.emu_stop();
+            return None;
+        }
+        "exit" | "_exit" | "abort" | "__assert_fail" => {
             st.stop = Some(format!("{}({:#x})", name, a[0]));
             let _ = emu.emu_stop();
             return None;
@@ -317,6 +731,7 @@ fn main() -> Result<()> {
     // runs (no STATE) build the synthetic environment exactly as before.
     let state_prefix = std::env::var("STATE").ok().filter(|v| !v.is_empty());
     let mut stubs: HashMap<u64, String> = HashMap::new();
+    let mut dsym: HashMap<String, u64> = HashMap::new();
     let mut state_span: Option<(u64, u64)> = None;
     let mut img_span_elf = (0u64, 0u64);
     if let Some(prefix) = &state_prefix {
@@ -380,6 +795,13 @@ fn main() -> Result<()> {
             o.iter().filter_map(|(k, v)| {
                 let a = parse_hex(k)?;
                 Some((a, v.as_str()?.to_string()))
+            }).collect()
+        }).unwrap_or_default();
+        // dsym: name -> address with ALL aliases (dlsym lookups). Values are
+        // plain decimal numbers.
+        dsym = meta["dsym"].as_object().map(|o| {
+            o.iter().filter_map(|(k, v)| {
+                Some((k.to_string(), v.as_u64()?))
             }).collect()
         }).unwrap_or_default();
         state_span = Some((
@@ -483,6 +905,16 @@ fn main() -> Result<()> {
     emu.reg_write(RegisterX86::EFLAGS, 0x202).ok();
     } // else: STATE mode skipped the synthetic environment entirely
 
+    // Scratch page for the fake /dev DIR*/dirent/FILE* (STATE runs may not map
+    // the OBJ region; synthetic runs already mapped it, mem_map errors ignored).
+    for p in (OBJ..OBJ + 0x1000).step_by(0x1000) {
+        let _ = emu.mem_map(p, 0x1000, Prot::ALL);
+    }
+
+    // dlsym name->addr: the alias-complete dsym map, gap-filled from the
+    // stubs inversion (STATE runs without a dsym block still work).
+    let mut stubs_bn: HashMap<String, u64> = dsym.clone();
+    for (k, v) in &stubs { stubs_bn.entry(v.clone()).or_insert(*k); }
     let out = |n: &str| -> Result<std::io::BufWriter<std::fs::File>> {
         Ok(std::io::BufWriter::new(std::fs::File::create(format!("{}/{}", dir, n))?))
     };
@@ -553,12 +985,28 @@ fn main() -> Result<()> {
             s.stop = Some(format!("syscall {} ({:#x},{:#x})", nr, b, c));
             let _ = emu.emu_stop();
         }
-        let _ = emu.reg_write(RegisterX86::EAX, if nr == 20 { 1 } else { 0 });
+        // getdents/getdents64 (141/220) on the fake /dev scan: one hidraw0
+        // entry on the first call, EOF (0) afterwards.
+        let r = if intno == 0x80 && matches!(nr, 141 | 220) {
+            if s.devscan_pos == 0 {
+                s.devscan_pos = 1;
+                getdents_hidraw(emu, c);
+                24
+            } else {
+                0
+            }
+        } else if nr == 20 {
+            1
+        } else {
+            0
+        };
+        let _ = emu.reg_write(RegisterX86::EAX, r);
     }).map_err(|e| anyhow::anyhow!("{:?}", e))?;
 
     let s_c = st.clone();
     let (fh, ff, fi, ft, fp) = (f_handlers.clone(), f_fetches.clone(), f_imports.clone(), f_trace.clone(), f_paths.clone());
     let stubs_c = stubs.clone();
+    let stubs_bn_c = Rc::new(stubs_bn);
     let cache_c = cache.clone();
     let flat_c = flat.clone();
     emu.add_code_hook(0, u64::MAX, move |emu, addr, _size| {
@@ -578,9 +1026,9 @@ fn main() -> Result<()> {
         if let Some(name) = stubs_c.get(&addr) {
             let esp = emu.reg_read(RegisterX86::ESP).unwrap_or(0);
             let ret = u32_at(emu, esp);
-            let a: [u64; 6] = std::array::from_fn(|i| u32_at(emu, esp + 4 + 4 * i as u64));
+            let a: [u64; 12] = std::array::from_fn(|i| u32_at(emu, esp + 4 + 4 * i as u64));
             let strs: Vec<String> = a[..2].iter().map(|p| if *p > 0x1000 { cstr(emu, *p).filter(|x| x.len() > 1 && x.is_ascii()).unwrap_or_default() } else { String::new() }).collect();
-            let r = libc(emu, &mut s, name, &a, esp);
+            let r = libc(emu, &mut s, name, &a, esp, &stubs_bn_c);
             let _ = writeln!(fi.borrow_mut(), "{{\"n\":{},\"name\":\"{}\",\"args\":[{}],\"ret_to\":{},\"ret\":{},\"s0\":{:?},\"s1\":{:?}}}",
                 s.n, name, a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","), ret,
                 r.map(|x| x.to_string()).unwrap_or("null".into()), strs[0], strs[1]);
