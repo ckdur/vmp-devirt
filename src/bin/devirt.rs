@@ -26,11 +26,12 @@ fn main() -> Result<()> {
         eprintln!("  devirt synth <chains.json>           # cross-check mined chains by re-synthesis");        eprintln!("  devirt handlers <trace> <memlog> <bin>  # handler blocks via vctx-stores + back-slice");
         eprintln!("  devirt brighten <ll> [--regs <json> --pool <json> --image <bin> --base <hex> --out <ll>]");
         eprintln!("  devirt fetch <trace> <bin> [--memlog <ml>]  # dispatch-anchored fetch discovery");
-        eprintln!("  devirt mba <exprs>                  # MBA simplify + cluster keys (s-expr lines)");
+        eprintln!("  devirt slotmap <reads> <paths> <dataflow> <handlers> <asm> <out>  # SlotMap producer-resolved dataflow
+  devirt mba <exprs>                  # MBA simplify + cluster keys (s-expr lines)");
         eprintln!("                                           # Saturn-subset: const-pool fold + stack slots");
         std::process::exit(2);
     }
-    let bin = if ["merge", "map", "sense", "dispatch", "mine-live", "mine-hits", "handlers", "synth", "brighten", "fetch", "mba"].contains(&args[1].as_str()) {
+    let bin = if ["merge", "map", "sense", "dispatch", "mine-live", "mine-hits", "handlers", "synth", "brighten", "fetch", "mba", "slotmap"].contains(&args[1].as_str()) {
         // Merge/sense/dispatch/mine-live/mine-hits/handlers work on raw
         // files, not PEs (handlers takes its binary as args[4]).
         None
@@ -904,6 +905,163 @@ fn main() -> Result<()> {
                 };
                 println!("  {:#x} via {:#x} base={} votes={}{}", c.va, c.via_dispatch, c.base, c.votes, extra);
             }
+        }
+        other if other == "slotmap" => {
+            if args.len() < 8 {
+                eprintln!("slotmap <reads.jsonl> <paths.jsonl> <dataflow.jsonl> <handlers.jsonl> <asm.txt> <out.txt>");
+                std::process::exit(2);
+            }
+            use std::collections::HashMap;
+            use std::io::{BufRead, BufReader};
+            use vmp_devirt::backend::dataflow::SlotMap;
+            let jsonl = |p: &str| -> Result<Vec<serde_json::Value>> {
+                let mut out = Vec::new();
+                for line in BufReader::new(std::fs::File::open(p)?).lines() {
+                    out.push(serde_json::from_str(&line?)?);
+                }
+                Ok(out)
+            };
+            // eip -> handler: the reads carry eip, and paths.jsonl lists every
+            // handler's instructions (exact attribution; the deduped edges'
+            // dispatch counters do not cover the repeat dispatches).
+            let mut eip2h: HashMap<u64, u64> = HashMap::new();
+            for v in jsonl(&args[3])? {
+                let h = v["handler"].as_u64().unwrap_or(0);
+                if let Some(ins) = v["insns"].as_array() {
+                    for a in ins {
+                        if let Some(a) = a.as_u64() {
+                            eip2h.insert(a, h);
+                        }
+                    }
+                }
+            }
+            // dispatch counter -> (handler, entry GPRs) for the slot bases
+            let mut edges: HashMap<u64, (u64, [u64; 4])> = HashMap::new();
+            for v in jsonl(&args[5])? {
+                let n = v["n"].as_u64().unwrap_or(0);
+                let handler = v["handler"].as_u64().unwrap_or(0);
+                let g = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                edges.entry(n).or_insert((handler, [g("esp"), g("ebp"), g("edi"), g("esi")]));
+            }
+            // handler -> (read slots, write slots)
+            let parse_slots = |v: &serde_json::Value, k: &str| -> Vec<(usize, u64)> {
+                let mut out = Vec::new();
+                if let Some(ws) = v[k].as_array() {
+                    for w in ws {
+                        if let Some(s) = w.as_str() {
+                            if let Some((b, off)) = s.split_once('+') {
+                                let bidx = match b { "esp" => 0, "ebp" => 1, "edi" => 2, "esi" => 3, _ => continue };
+                                if let Ok(o) = u64::from_str_radix(off.trim_start_matches("0x"), 16) {
+                                    out.push((bidx, o));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let mut flow: HashMap<u64, (Vec<(usize, u64)>, Vec<(usize, u64)>)> = HashMap::new();
+            for v in jsonl(&args[4])? {
+                let hh = u64::from_str_radix(v["handler"].as_str().unwrap_or("0").trim_start_matches("0x"), 16)?;
+                flow.insert(hh, (parse_slots(&v, "reads"), parse_slots(&v, "writes")));
+            }
+            // stream the reads in order
+            let mut sm = SlotMap::new();
+            let mut last_writer: HashMap<(usize, u64), (u64, u64)> = HashMap::new();
+            let mut producers: HashMap<(u64, (usize, u64)), (u64, u64)> = HashMap::new();
+            let (mut total, mut covered, mut unattrib) = (0u64, 0u64, 0u64);
+            let mut prev_h = u64::MAX;
+            let mut prev_bases = [0u64; 4];
+            for line in BufReader::new(std::fs::File::open(&args[2])?).lines() {
+                let v: serde_json::Value = serde_json::from_str(&line?)?;
+                let addr = v["addr"].as_u64().unwrap_or(0);
+                let val = v["val"].as_u64().unwrap_or(0);
+                let size = v["size"].as_u64().unwrap_or(4) as usize;
+                let n = v["handler_n"].as_u64().unwrap_or(0);
+                let Some(&h) = eip2h.get(&v["eip"].as_u64().unwrap_or(0)) else { unattrib += 1; continue };
+                // the LIVE bases of THIS dispatch (the first-occurrence entry
+                // bases drift as the VM stack moves; the offsets are exact
+                // only against the live regs)
+                let live_bases = edges.get(&n).map(|(_, b)| *b);
+                if h != prev_h {
+                    // the previous handler just ran: feed its writes (the
+                    // addresses via the previous dispatch's live bases). The
+                    // write VALUES are not logged, so a write only resets.
+                    // Also reset the NEW handler's own write slots up front:
+                    // a handler that writes a slot and reads it back mid-run
+                    // must not be judged against the stale producer value.
+                    for hh in [prev_h, h] {
+                        if let Some((_, ws)) = flow.get(&hh) {
+                            let bases = if hh == prev_h { prev_bases } else { live_bases.unwrap_or(prev_bases) };
+                            for &(bidx, off) in ws {
+                                let waddr = (bases[bidx] + off) & 0xffff_ffff;
+                                sm.clear(waddr, 4);
+                                last_writer.insert((bidx, off), (v["insn"].as_u64().unwrap_or(0), hh));
+                            }
+                        }
+                    }
+                    prev_h = h;
+                }
+                let mut slot = None;
+                if let Some(bases) = live_bases {
+                    for (bidx, base) in bases.iter().enumerate() {
+                        let off = (addr.wrapping_sub(*base)) & 0xffff_ffff;
+                        if off < 0x400 {
+                            slot = Some((bidx, off));
+                            break;
+                        }
+                    }
+                }
+                if let Some(b) = live_bases { prev_bases = b; }
+                total += 1;
+                if let Some(s) = slot {
+                    if let Some(pro) = last_writer.get(&s) {
+                        covered += 1;
+                        producers.entry((h, s)).or_insert(*pro);
+                    }
+                    if sm.feed(false, addr, size.min(8), val).is_none() {
+                        sm.feed(true, addr, size.min(8), val);
+                    }
+                }
+            }
+            // emit: per handler (first-occurrence order = the edges file), the
+            // input slots with their producers
+            // annotate the assembly's input slots with their producers
+            // (the inputs come from the fetch decs, listed in the asm; the
+            // dataflow's read-slots are empty — the brighten never resolved
+            // the reads)
+            let mut out = String::new();
+            out.push_str(&format!("slotmap: {} reads, {} covered ({:.1}%), {} unattributed, {} mismatches ({:.2}%)\n\n",
+                total, covered, 100.0 * covered as f64 / total.max(1) as f64,
+                unattrib, sm.mismatches, sm.mismatch_rate()));
+            let mut seen = std::collections::HashSet::new();
+            for line in std::fs::read_to_string(&args[6])?.lines() {
+                let Some((_, rest)) = line.split_once("= h_") else { continue };
+                let (hh8, inputs) = rest.split_once('(').unwrap_or(("", ""));
+                let hh = u64::from_str_radix(hh8.trim_start_matches("h_").split_whitespace().next().unwrap_or("0"), 16).unwrap_or(0);
+                let mut ins = Vec::new();
+                for tok in inputs.split(',') {
+                    let t = tok.trim();
+                    if let Some(vv) = t.strip_prefix("v[") {
+                        if let Ok(off) = u64::from_str_radix(vv.trim_end_matches(']').trim_start_matches("0x"), 16) {
+                            if let Some((pn, ph)) = producers.get(&(hh, (0, off))) {
+                                ins.push(format!("v[{:#x}]<-step {}(h_{:08x})", off, pn, ph));
+                            } else if seen.insert((hh, off)) {
+                                ins.push(format!("v[{:#x}]<-?", off));
+                            }
+                        }
+                    }
+                }
+                if ins.is_empty() {
+                    out.push_str(line);
+                } else {
+                    out.push_str(&format!("{}    ; {}", line, ins.join(", ")));
+                }
+                out.push('\n');
+            }
+            std::fs::write(&args[7], &out)?;
+            println!("{}", out.lines().next().unwrap_or(""));
+            println!("wrote {}", args[7]);
         }
         other if other == "mba" => {
             if args.len() < 3 {

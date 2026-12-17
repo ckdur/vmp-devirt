@@ -48,6 +48,15 @@ impl SlotMap {
         }
     }
 
+    /// A write invalidates the stored bytes (the next read re-canonicalizes).
+    /// Used by the slotmap driver, where the write VALUES are not logged:
+    /// only the read-after-write values are known.
+    pub fn clear(&mut self, addr: u64, size: usize) {
+        for k in 0..size.min(8) {
+            self.bytes.remove(&(addr + k as u64));
+        }
+    }
+
     pub fn mismatch_rate(&self) -> f64 {
         100.0 * self.mismatches as f64 / self.checked.max(1) as f64
     }
